@@ -342,6 +342,35 @@ func buildRegex(opts *options) *regexp.Regexp {
 	return re
 }
 
+// ---- line reading (no length limit, unlike bufio.Scanner) ----
+
+// readLines reads r line-by-line with no maximum line length, unlike
+// bufio.Scanner which errors with "token too long" past its buffer size.
+// Trailing \n and, if present, a preceding \r are stripped (matching
+// bufio.ScanLines behavior).
+func readLines(r io.Reader) ([]string, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	var lines []string
+	for {
+		line, err := br.ReadString('\n')
+		if len(line) > 0 {
+			if strings.HasSuffix(line, "\n") {
+				line = line[:len(line)-1]
+				if strings.HasSuffix(line, "\r") {
+					line = line[:len(line)-1]
+				}
+			}
+			lines = append(lines, line)
+		}
+		if err != nil {
+			if err == io.EOF {
+				return lines, nil
+			}
+			return lines, err
+		}
+	}
+}
+
 // ---- load patterns from file ----
 
 func loadPatternFile(path string) []string {
@@ -350,10 +379,12 @@ func loadPatternFile(path string) []string {
 		fatal(2, "cannot open pattern file %q: %v", path, err)
 	}
 	defer f.Close()
+	lines, err := readLines(f)
+	if err != nil {
+		fatal(2, "cannot read pattern file %q: %v", path, err)
+	}
 	var patterns []string
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := sc.Text()
+	for _, line := range lines {
 		if line != "" {
 			patterns = append(patterns, line)
 		}
@@ -416,11 +447,6 @@ type lineRange struct{ start, end int } // inclusive
 func grepReader(r io.Reader, filename string, re *regexp.Regexp, opts *options, multiFile bool) grepResult {
 	showFile := (multiFile || opts.forceFile) && !opts.noFileName
 
-	sc := bufio.NewScanner(r)
-	// Allow lines up to 1 MiB
-	buf := make([]byte, 0, 64*1024)
-	sc.Buffer(buf, 1024*1024)
-
 	var (
 		lineNum int
 		before  = newRing(opts.beforeCtx)
@@ -456,12 +482,13 @@ func grepReader(r io.Reader, filename string, re *regexp.Regexp, opts *options, 
 	var lines []numberedLine
 
 	// Read all lines into memory for context-aware two-pass processing
-	for sc.Scan() {
-		lineNum++
-		lines = append(lines, numberedLine{lineNum, sc.Text()})
-	}
-	if err := sc.Err(); err != nil {
+	rawLines, err := readLines(r)
+	if err != nil {
 		warn("%s: %v", filename, err)
+	}
+	for _, text := range rawLines {
+		lineNum++
+		lines = append(lines, numberedLine{lineNum, text})
 	}
 
 	// Simple two-pass: collect match line numbers, then print with context
