@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"fmt"
 	"io"
 	"io/fs"
@@ -22,6 +23,9 @@ var progName string
 func init() {
 	progName = strings.TrimSuffix(filepath.Base(os.Args[0]), filepath.Ext(os.Args[0]))
 }
+
+// version is set to the released tag (e.g. "v1.0.1"). Bump it with each release.
+const version = "v1.0.1"
 
 // ---- stdout / stderr writers ----
 
@@ -94,6 +98,25 @@ type options struct {
 	beforeCtx   int      // -B N
 	flagColor   bool
 	flagNoColor bool
+
+	noMessages  bool   // -s / --no-messages
+	fixedStrings bool  // -F / --fixed-strings
+	basicRegexp bool   // -G / --basic-regexp (POSIX BRE)
+	byteOffset  bool   // -b / --byte-offset
+	initialTab  bool   // -T / --initial-tab
+	nullData    bool   // -z / --null-data (NUL-separated input/output records)
+	nullAfterName bool // -Z / --null (NUL after filename in -l/-L/-c output)
+	binaryFiles string // --binary-files=TYPE: "binary" (default), "text" (-a), "without-match" (-I)
+	label       string // --label=LABEL (name used for stdin)
+	directoriesAct string // -d / --directories=ACTION: "read" (default), "skip", "recurse"
+	includeGlobs []string // --include=GLOB (repeatable)
+	excludeGlobs []string // --exclude=GLOB / --exclude-from=FILE (repeatable)
+	excludeDirs  []string // --exclude-dir=DIR (repeatable)
+	groupSep    string // --group-separator=SEP (default "--")
+	noGroupSep  bool   // --no-group-separator
+	showVersion bool   // -V / --version
+
+	directoriesActSet bool // true once -d/--directories is explicitly given
 }
 
 // ---- fatal / warn ----
@@ -103,14 +126,26 @@ func fatal(code int, format string, args ...any) {
 	os.Exit(code)
 }
 
+// noMessages mirrors options.noMessages (-s / --no-messages); set once in
+// main() before any warn() calls can happen.
+var noMessages bool
+
 func warn(format string, args ...any) {
+	if noMessages {
+		return
+	}
 	fmt.Fprintf(stderr, progName+": "+format+"\n", args...)
 }
 
 // ---- flag parsing ----
 
 func parseFlags(args []string) (*options, []string) {
-	opts := &options{maxCount: 0}
+	opts := &options{
+		maxCount:       0,
+		binaryFiles:    "binary",
+		groupSep:       "--",
+		directoriesAct: "read",
+	}
 	var rest []string
 
 	intArg := func(flag string, i *int, all []string) int {
@@ -134,20 +169,169 @@ func parseFlags(args []string) (*options, []string) {
 			break
 		}
 
-		// Long flags
-		switch arg {
-		case "--color":
-			opts.flagColor = true
-			i++
-			continue
-		case "--no-color":
-			opts.flagNoColor = true
-			i++
-			continue
-		case "--help", "-h":
-			if arg == "--help" {
-				usage()
+		if strings.HasPrefix(arg, "--") {
+			name := arg[2:]
+			value := ""
+			hasValue := false
+			if eq := strings.IndexByte(name, '='); eq >= 0 {
+				value = name[eq+1:]
+				name = name[:eq]
+				hasValue = true
 			}
+
+			need := func(flag string) string {
+				if hasValue {
+					return value
+				}
+				i++
+				if i >= len(args) {
+					fatal(2, "option '--%s' requires an argument", flag)
+				}
+				return args[i]
+			}
+			needInt := func(flag string) int {
+				s := need(flag)
+				n, err := strconv.Atoi(s)
+				if err != nil || n < 0 {
+					fatal(2, "option '--%s': invalid number %q", flag, s)
+				}
+				return n
+			}
+
+			switch name {
+			case "help":
+				usage()
+			case "version":
+				opts.showVersion = true
+			case "color", "colour":
+				if hasValue {
+					switch strings.ToLower(value) {
+					case "always", "yes", "force":
+						opts.flagColor = true
+					case "never", "no", "none":
+						opts.flagNoColor = true
+					case "auto", "tty":
+						// leave automatic detection in place
+					default:
+						fatal(2, "unknown --color value %q", value)
+					}
+				} else {
+					opts.flagColor = true
+				}
+			case "no-color", "no-colour":
+				opts.flagNoColor = true
+			case "regexp":
+				opts.patterns = append(opts.patterns, need("regexp"))
+			case "file":
+				opts.patternFile = need("file")
+			case "ignore-case":
+				opts.ignoreCase = true
+			case "no-ignore-case":
+				opts.ignoreCase = false
+			case "invert-match":
+				opts.invert = true
+			case "word-regexp":
+				opts.wholeWord = true
+			case "line-regexp":
+				opts.wholeLine = true
+			case "line-number":
+				opts.lineNum = true
+			case "count":
+				opts.countOnly = true
+			case "files-with-matches":
+				opts.filesMatch = true
+			case "files-without-match":
+				opts.filesNoMatch = true
+			case "only-matching":
+				opts.onlyMatch = true
+			case "with-filename":
+				opts.forceFile = true
+			case "no-filename":
+				opts.noFileName = true
+			case "max-count":
+				opts.maxCount = needInt("max-count")
+			case "after-context":
+				opts.afterCtx = needInt("after-context")
+			case "before-context":
+				opts.beforeCtx = needInt("before-context")
+			case "context":
+				n := 2
+				if hasValue {
+					var err error
+					n, err = strconv.Atoi(value)
+					if err != nil || n < 0 {
+						fatal(2, "option '--context': invalid number %q", value)
+					}
+				}
+				opts.afterCtx = n
+				opts.beforeCtx = n
+			case "recursive", "dereference-recursive":
+				opts.recursive = true
+			case "quiet", "silent":
+				opts.quiet = true
+			case "no-messages":
+				opts.noMessages = true
+			case "fixed-strings":
+				opts.fixedStrings = true
+			case "basic-regexp":
+				opts.basicRegexp = true
+			case "extended-regexp":
+				// already the default matching mode
+			case "perl-regexp":
+				// accepted; uses the same RE2 engine as default (no
+				// backreferences or lookaround — see README)
+			case "byte-offset":
+				opts.byteOffset = true
+			case "initial-tab":
+				opts.initialTab = true
+			case "null-data":
+				opts.nullData = true
+			case "null":
+				opts.nullAfterName = true
+			case "text":
+				opts.binaryFiles = "text"
+			case "binary-files":
+				v := need("binary-files")
+				switch v {
+				case "binary", "text", "without-match":
+					opts.binaryFiles = v
+				default:
+					fatal(2, "unknown --binary-files value %q", v)
+				}
+			case "label":
+				opts.label = need("label")
+			case "directories":
+				v := need("directories")
+				switch v {
+				case "read", "skip", "recurse":
+					opts.directoriesAct = v
+					opts.directoriesActSet = true
+				default:
+					fatal(2, "unknown --directories value %q (expected read, skip, or recurse)", v)
+				}
+			case "devices":
+				need("devices") // accepted for compatibility; Windows has no POSIX device files
+			case "include":
+				opts.includeGlobs = append(opts.includeGlobs, need("include"))
+			case "exclude":
+				opts.excludeGlobs = append(opts.excludeGlobs, need("exclude"))
+			case "exclude-dir":
+				opts.excludeDirs = append(opts.excludeDirs, need("exclude-dir"))
+			case "exclude-from":
+				opts.excludeGlobs = append(opts.excludeGlobs, loadPatternFile(need("exclude-from"))...)
+			case "group-separator":
+				opts.groupSep = need("group-separator")
+			case "no-group-separator":
+				opts.noGroupSep = true
+			case "unix-byte-offsets":
+				// accepted for compatibility; offsets are already raw byte counts
+			case "line-buffered":
+				// accepted for compatibility; output is already unbuffered per line
+			default:
+				fatal(2, "unknown option '--%s'", name)
+			}
+			i++
+			continue
 		}
 
 		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
@@ -268,6 +452,68 @@ func parseFlags(args []string) (*options, []string) {
 				case 'q':
 					opts.quiet = true
 					j++
+				case 's':
+					opts.noMessages = true
+					j++
+				case 'F':
+					opts.fixedStrings = true
+					j++
+				case 'G':
+					opts.basicRegexp = true
+					j++
+				case 'E':
+					j++ // extended regexp: already the default mode
+				case 'P':
+					j++ // perl regexp: accepted, same RE2 engine as default
+				case 'b':
+					opts.byteOffset = true
+					j++
+				case 'T':
+					opts.initialTab = true
+					j++
+				case 'z':
+					opts.nullData = true
+					j++
+				case 'Z':
+					opts.nullAfterName = true
+					j++
+				case 'a':
+					opts.binaryFiles = "text"
+					j++
+				case 'I':
+					opts.binaryFiles = "without-match"
+					j++
+				case 'y':
+					opts.ignoreCase = true // obsolete alias for -i
+					j++
+				case 'u':
+					j++ // unix-byte-offsets: no-op, offsets are already raw byte counts
+				case 'V':
+					opts.showVersion = true
+					j++
+				case 'd':
+					j++
+					var v string
+					if j < len(runes) {
+						v = string(runes[j:])
+						j = len(runes)
+					} else {
+						v = intArgStr("d", &i, args)
+					}
+					switch v {
+					case "read", "skip", "recurse":
+						opts.directoriesAct = v
+						opts.directoriesActSet = true
+					default:
+						fatal(2, "-d: unknown ACTION %q (expected read, skip, or recurse)", v)
+					}
+				case 'D':
+					j++
+					if j < len(runes) {
+						j = len(runes)
+					} else {
+						intArgStr("D", &i, args) // accepted for compatibility, value discarded
+					}
 				default:
 					fatal(2, "unknown option -%c", ch)
 				}
@@ -319,6 +565,12 @@ func buildRegex(opts *options) *regexp.Regexp {
 	// Join multiple patterns with |
 	parts := make([]string, len(opts.patterns))
 	for i, p := range opts.patterns {
+		switch {
+		case opts.fixedStrings:
+			p = regexp.QuoteMeta(p)
+		case opts.basicRegexp:
+			p = basicToExtended(p)
+		}
 		parts[i] = "(?:" + p + ")"
 	}
 	combined := strings.Join(parts, "|")
@@ -342,25 +594,92 @@ func buildRegex(opts *options) *regexp.Regexp {
 	return re
 }
 
+// basicToExtended translates a POSIX basic regular expression (BRE, as used
+// by -G/--basic-regexp) into the extended syntax (ERE) this tool otherwise
+// compiles. In BRE, ( ) { } | + ? are literal characters and gain their
+// special meaning only when backslash-escaped; ERE (and Go's regexp syntax)
+// is the reverse. Bracket expressions ([...]) are copied through untouched.
+// Backreferences (\1..\9) aren't translated since Go's RE2 engine can't
+// execute them either way.
+func basicToExtended(p string) string {
+	var b strings.Builder
+	runes := []rune(p)
+	n := len(runes)
+	for i := 0; i < n; {
+		c := runes[i]
+		switch c {
+		case '\\':
+			if i+1 < n {
+				next := runes[i+1]
+				switch next {
+				case '(', ')', '{', '}', '|', '+', '?':
+					b.WriteRune(next) // BRE special -> ERE special
+				default:
+					b.WriteRune(c)
+					b.WriteRune(next)
+				}
+				i += 2
+				continue
+			}
+			b.WriteRune(c)
+			i++
+		case '(', ')', '{', '}', '|', '+', '?':
+			b.WriteRune('\\')
+			b.WriteRune(c) // literal in BRE -> escape for ERE
+			i++
+		case '[':
+			start := i
+			j := i + 1
+			if j < n && runes[j] == '^' {
+				j++
+			}
+			if j < n && runes[j] == ']' {
+				j++
+			}
+			for j < n && runes[j] != ']' {
+				j++
+			}
+			if j < n {
+				j++ // include closing ]
+			}
+			b.WriteString(string(runes[start:j]))
+			i = j
+		default:
+			b.WriteRune(c)
+			i++
+		}
+	}
+	return b.String()
+}
+
 // ---- line reading (no length limit, unlike bufio.Scanner) ----
 
-// readLines reads r line-by-line with no maximum line length, unlike
-// bufio.Scanner which errors with "token too long" past its buffer size.
-// Trailing \n and, if present, a preceding \r are stripped (matching
-// bufio.ScanLines behavior).
-func readLines(r io.Reader) ([]string, error) {
-	br := bufio.NewReaderSize(r, 64*1024)
-	var lines []string
+// rawLine is one record read by readLinesFrom, with the byte offset (within
+// the stream) where its content begins — used for -b/--byte-offset.
+type rawLine struct {
+	text   string
+	offset int64
+}
+
+// readLinesFrom reads br record-by-record, split on delim, with no maximum
+// record length — unlike bufio.Scanner, which errors with "token too long"
+// past its buffer size. A trailing delim is stripped, and when delim is '\n'
+// a preceding \r is also stripped (matching bufio.ScanLines behavior).
+func readLinesFrom(br *bufio.Reader, delim byte) ([]rawLine, error) {
+	var lines []rawLine
+	var offset int64
 	for {
-		line, err := br.ReadString('\n')
-		if len(line) > 0 {
-			if strings.HasSuffix(line, "\n") {
-				line = line[:len(line)-1]
-				if strings.HasSuffix(line, "\r") {
-					line = line[:len(line)-1]
+		raw, err := br.ReadString(delim)
+		if len(raw) > 0 {
+			text := raw
+			if strings.HasSuffix(text, string(delim)) {
+				text = text[:len(text)-1]
+				if delim == '\n' && strings.HasSuffix(text, "\r") {
+					text = text[:len(text)-1]
 				}
 			}
-			lines = append(lines, line)
+			lines = append(lines, rawLine{text: text, offset: offset})
+			offset += int64(len(raw))
 		}
 		if err != nil {
 			if err == io.EOF {
@@ -369,6 +688,16 @@ func readLines(r io.Reader) ([]string, error) {
 			return lines, err
 		}
 	}
+}
+
+// readLines reads r as newline-separated text with no maximum line length.
+func readLines(r io.Reader) ([]string, error) {
+	raw, err := readLinesFrom(bufio.NewReaderSize(r, 64*1024), '\n')
+	out := make([]string, len(raw))
+	for i, l := range raw {
+		out[i] = l.text
+	}
+	return out, err
 }
 
 // ---- load patterns from file ----
@@ -444,22 +773,48 @@ type lineRange struct{ start, end int } // inclusive
 
 // ---- core grep ----
 
+// recordSep returns the byte written after each output record: NUL when
+// -z/--null-data is set (matching its input record separator), else "\n".
+func recordSep(opts *options) string {
+	if opts.nullData {
+		return "\x00"
+	}
+	return "\n"
+}
+
 func grepReader(r io.Reader, filename string, re *regexp.Regexp, opts *options, multiFile bool) grepResult {
 	showFile := (multiFile || opts.forceFile) && !opts.noFileName
+	end := recordSep(opts)
 
-	var (
-		lineNum int
-		before  = newRing(opts.beforeCtx)
-		printed = map[int]bool{} // line numbers already printed (context dedup)
-	)
-	_ = before
+	br := bufio.NewReaderSize(r, 64*1024)
 
-	printLine := func(lnum int, line, sep string) {
-		if printed[lnum] {
-			return
+	// Skip binary sniffing under -z: NUL is the intentional record
+	// separator there, not a sign of binary content.
+	if opts.binaryFiles != "text" && !opts.nullData {
+		peek, _ := br.Peek(8000)
+		if bytes.IndexByte(peek, 0) >= 0 {
+			switch opts.binaryFiles {
+			case "without-match":
+				return grepResult{}
+			default: // "binary"
+				data, _ := io.ReadAll(br)
+				if re.Match(data) {
+					if !opts.quiet {
+						fmt.Fprintf(stdout, "Binary file %s matches\n", filename)
+					}
+					return grepResult{matched: true, count: 1}
+				}
+				return grepResult{}
+			}
 		}
-		printed[lnum] = true
+	}
 
+	delim := byte('\n')
+	if opts.nullData {
+		delim = 0
+	}
+
+	printLine := func(lnum int, line, sep string, offset int64) {
 		var sb strings.Builder
 		if showFile {
 			sb.WriteString(col(colorFile, filename))
@@ -469,33 +824,43 @@ func grepReader(r io.Reader, filename string, re *regexp.Regexp, opts *options, 
 			sb.WriteString(col(colorLineNum, strconv.Itoa(lnum)))
 			sb.WriteString(col(colorSep, sep))
 		}
+		if opts.byteOffset {
+			sb.WriteString(col(colorLineNum, strconv.FormatInt(offset, 10)))
+			sb.WriteString(col(colorSep, sep))
+		}
+		if opts.initialTab {
+			sb.WriteString("\t")
+		}
 		sb.WriteString(line)
-		fmt.Fprintln(stdout, sb.String())
+		fmt.Fprint(stdout, sb.String(), end)
 	}
 
-	// beforeLines stores (lineNum, text) pairs
+	// beforeLines stores (lineNum, text, offset) pairs
 	type numberedLine struct {
-		n    int
-		text string
+		n      int
+		text   string
+		offset int64
 	}
 
 	var lines []numberedLine
+	var lineNum int
 
-	// Read all lines into memory for context-aware two-pass processing
-	rawLines, err := readLines(r)
+	// Read all records into memory for context-aware two-pass processing
+	rawLines, err := readLinesFrom(br, delim)
 	if err != nil {
 		warn("%s: %v", filename, err)
 	}
-	for _, text := range rawLines {
+	for _, l := range rawLines {
 		lineNum++
-		lines = append(lines, numberedLine{lineNum, text})
+		lines = append(lines, numberedLine{lineNum, l.text, l.offset})
 	}
 
 	// Simple two-pass: collect match line numbers, then print with context
 	type matchedLine struct {
-		n    int
-		text string
-		locs [][]int // re match locations within text
+		n      int
+		text   string
+		offset int64
+		locs   [][]int // re match locations within text
 	}
 	var matches []matchedLine
 
@@ -507,7 +872,7 @@ func grepReader(r io.Reader, filename string, re *regexp.Regexp, opts *options, 
 			locs = nil
 		}
 		if matched {
-			matches = append(matches, matchedLine{l.n, l.text, locs})
+			matches = append(matches, matchedLine{l.n, l.text, l.offset, locs})
 		}
 	}
 
@@ -523,23 +888,28 @@ func grepReader(r io.Reader, filename string, re *regexp.Regexp, opts *options, 
 			c = opts.maxCount
 		}
 		if showFile {
-			fmt.Fprintf(stdout, "%s:%d\n", col(colorFile, filename), c)
+			if opts.nullAfterName {
+				fmt.Fprint(stdout, col(colorFile, filename), "\x00")
+			} else {
+				fmt.Fprintf(stdout, "%s:", col(colorFile, filename))
+			}
+			fmt.Fprint(stdout, c, end)
 		} else {
-			fmt.Fprintf(stdout, "%d\n", c)
+			fmt.Fprint(stdout, c, end)
 		}
 		return result
 	}
 
 	if opts.filesMatch {
 		if len(matches) > 0 {
-			fmt.Fprintln(stdout, col(colorFile, filename))
+			printFilename(filename, opts)
 		}
 		return result
 	}
 
 	if opts.filesNoMatch {
 		if len(matches) == 0 {
-			fmt.Fprintln(stdout, col(colorFile, filename))
+			printFilename(filename, opts)
 		}
 		return result
 	}
@@ -572,11 +942,12 @@ func grepReader(r io.Reader, filename string, re *regexp.Regexp, opts *options, 
 	hasCtx := opts.beforeCtx > 0 || opts.afterCtx > 0
 
 	for _, rng := range merged {
-		if prevEnd >= 0 && hasCtx {
-			fmt.Fprintln(stdout, col(colorSep, "--"))
+		if prevEnd >= 0 && hasCtx && !opts.noGroupSep {
+			fmt.Fprint(stdout, col(colorSep, opts.groupSep), end)
 		}
 		for n := rng.start; n <= rng.end; n++ {
-			line := lines[n-1].text
+			l := lines[n-1]
+			line := l.text
 			m, isMatch := matchIndex[n]
 			sep := ":"
 			if !isMatch {
@@ -585,23 +956,32 @@ func grepReader(r io.Reader, filename string, re *regexp.Regexp, opts *options, 
 			if isMatch && opts.onlyMatch {
 				for _, loc := range m.locs {
 					part := line[loc[0]:loc[1]]
-					printLine(n, col(colorMatch, part), sep)
+					printLine(n, col(colorMatch, part), sep, l.offset+int64(loc[0]))
 				}
 			} else if isMatch {
 				highlighted := highlightMatches(line, m.locs)
-				printLine(n, highlighted, sep)
+				printLine(n, highlighted, sep, l.offset)
 				printedCount++
 				if opts.maxCount > 0 && printedCount >= opts.maxCount {
 					return result
 				}
 			} else {
-				printLine(n, line, sep)
+				printLine(n, line, sep, l.offset)
 			}
 		}
 		prevEnd = rng.end
 	}
 
 	return result
+}
+
+// printFilename prints filename for -l/-L output, honoring -Z/--null.
+func printFilename(filename string, opts *options) {
+	if opts.nullAfterName {
+		fmt.Fprint(stdout, col(colorFile, filename), "\x00")
+		return
+	}
+	fmt.Fprint(stdout, col(colorFile, filename), recordSep(opts))
 }
 
 // highlightMatches wraps matched regions in color.
@@ -651,10 +1031,20 @@ func grepPath(path string, re *regexp.Regexp, opts *options, multiFile bool) (ma
 
 	if info.IsDir() {
 		if !opts.recursive {
-			warn("%q is a directory (use -r to recurse)", path)
-			return false
+			if !opts.directoriesActSet {
+				warn("%q is a directory (use -r to recurse)", path)
+				return false
+			}
+			switch opts.directoriesAct {
+			case "skip":
+				return false
+			case "recurse":
+				return grepDir(path, re, opts)
+			}
+			// "read": fall through and attempt to read it like a regular file
+		} else {
+			return grepDir(path, re, opts)
 		}
-		return grepDir(path, re, opts)
 	}
 
 	f, err := os.Open(path)
@@ -676,6 +1066,12 @@ func grepDir(dir string, re *regexp.Regexp, opts *options) bool {
 			return nil
 		}
 		if d.IsDir() {
+			if path != dir && dirExcluded(d.Name(), opts) {
+				return fs.SkipDir
+			}
+			return nil
+		}
+		if !fileIncluded(d.Name(), opts) {
 			return nil
 		}
 		if grepPath(path, re, opts, true) {
@@ -689,6 +1085,34 @@ func grepDir(dir string, re *regexp.Regexp, opts *options) bool {
 	return matched
 }
 
+// dirExcluded reports whether a directory name matches --exclude-dir.
+func dirExcluded(name string, opts *options) bool {
+	for _, pat := range opts.excludeDirs {
+		if ok, _ := filepath.Match(pat, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
+// fileIncluded reports whether a file name passes --include/--exclude filters.
+func fileIncluded(name string, opts *options) bool {
+	for _, pat := range opts.excludeGlobs {
+		if ok, _ := filepath.Match(pat, name); ok {
+			return false
+		}
+	}
+	if len(opts.includeGlobs) == 0 {
+		return true
+	}
+	for _, pat := range opts.includeGlobs {
+		if ok, _ := filepath.Match(pat, name); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // ---- usage ----
 
 func usage() {
@@ -696,41 +1120,78 @@ func usage() {
        %s [OPTIONS] -e PATTERN [-e PATTERN...] [FILE...]
        %s [OPTIONS] -f PATTERNFILE [FILE...]
 
-Search for PATTERN in each FILE (extended regular expressions).
+Search for PATTERN in each FILE (extended regular expressions by default).
 Reads from stdin if no FILE is given.
 
+Pattern syntax:
+  -E, --extended-regexp     Extended regex (default; always on)
+  -G, --basic-regexp        Basic regex (POSIX BRE) syntax
+  -P, --perl-regexp         Accepted; same RE2 engine as default (no
+                             backreferences or lookaround)
+  -F, --fixed-strings       Match patterns as literal strings, not regex
+
 Matching:
-  -i              Ignore case
-  -v              Invert match (print non-matching lines)
-  -w              Match whole words only
-  -x              Match whole lines only
-  -e PATTERN      Use PATTERN (may be specified multiple times)
-  -f FILE         Read patterns from FILE (one per line)
+  -i, --ignore-case         Ignore case
+  -y                        Obsolete alias for -i
+  -v, --invert-match        Invert match (print non-matching lines)
+  -w, --word-regexp         Match whole words only
+  -x, --line-regexp         Match whole lines only
+  -e, --regexp=PATTERN      Use PATTERN (may be specified multiple times)
+  -f, --file=FILE           Read patterns from FILE (one per line)
 
 Output:
-  -n              Prefix each line with its line number
-  -c              Print only a count of matching lines per file
-  -l              Print only names of files with matches
-  -L              Print only names of files without matches
-  -o              Print only the matched part of each line
-  -H              Always print filename header
-  -h              Never print filename header
-  -m N            Stop after N matching lines
-  -q              Quiet — no output, exit code only
+  -n, --line-number         Prefix each line with its line number
+  -c, --count                Print only a count of matching lines per file
+  -l, --files-with-matches  Print only names of files with matches
+  -L, --files-without-match Print only names of files without matches
+  -o, --only-matching       Print only the matched part of each line
+  -H, --with-filename       Always print filename header
+  -h, --no-filename         Never print filename header
+  -b, --byte-offset         Print the byte offset of each match
+  -T, --initial-tab         Add a tab before line content for alignment
+  -m, --max-count=N         Stop after N matching lines
+  -q, --quiet, --silent     Quiet — no output, exit code only
+  -s, --no-messages         Suppress error messages
+  -z, --null-data           Input/output records are NUL-separated, not
+                             newline-separated
+  -Z, --null                Print NUL after filenames in -l/-L/-c output
+      --label=LABEL         Name to use for stdin input (default
+                             "(standard input)")
+      --group-separator=SEP Context group separator (default "--")
+      --no-group-separator  Don't print a context group separator
 
 Context:
-  -A N            Print N lines after each match
-  -B N            Print N lines before each match
-  -C N            Print N lines before and after each match
+  -A, --after-context=N     Print N lines after each match
+  -B, --before-context=N    Print N lines before each match
+  -C, --context=N           Print N lines before and after each match
 
 Traversal:
-  -r, -R          Recursively search directories
+  -r, -R, --recursive       Recursively search directories
+  -d, --directories=ACTION  Directory action when not recursive: read
+                             (default), skip, or recurse
+  -D, --devices=ACTION      Accepted for compatibility (no-op on Windows)
+      --include=GLOB        Only search files matching GLOB (repeatable)
+      --exclude=GLOB        Skip files matching GLOB (repeatable)
+      --exclude-dir=DIR     Skip directories matching DIR (repeatable)
+      --exclude-from=FILE   Read --exclude globs from FILE, one per line
+
+Binary files:
+  -a, --text                 Treat binary files as text
+  -I                          Skip binary files entirely
+      --binary-files=TYPE    binary (default), text, or without-match
 
 Color:
-  --color         Force color output on
-  --no-color      Force color output off
-  WINEGREP_COLOR  Set to always, never, or auto
-  NO_COLOR        Any value disables color (https://no-color.org)
+  --color, --colour[=WHEN]  Force color on, or set WHEN to always/never/auto
+  --no-color, --no-colour   Force color output off
+  WINEGREP_COLOR             Set to always, never, or auto
+  NO_COLOR                   Any value disables color (https://no-color.org)
+
+Other:
+  -u                          Accepted for compatibility (no-op)
+      --line-buffered        Accepted for compatibility (no-op)
+  -V, --version               Print version and exit
+  -h, --help                  Show this help (bare -h means --no-filename;
+                               use --help for this text)
 
 Exit codes:
   0  At least one match found
@@ -743,7 +1204,9 @@ Examples:
   %s -r -l "TODO" src/
   %s -A2 -B2 "panic" *.go
   %s -e "foo" -e "bar" file.txt
-`, progName, progName, progName, progName, progName, progName, progName, progName)
+  %s -o -b "v[0-9]+\.[0-9]+\.[0-9]+" CHANGELOG.md
+  %s -r --include="*.go" --exclude-dir=vendor "TODO" .
+`, progName, progName, progName, progName, progName, progName, progName, progName, progName, progName)
 	os.Exit(2)
 }
 
@@ -752,6 +1215,12 @@ Examples:
 func main() {
 	opts, rest := parseFlags(os.Args[1:])
 	resolveColor(opts.flagColor, opts.flagNoColor)
+	noMessages = opts.noMessages
+
+	if opts.showVersion {
+		fmt.Fprintf(stdout, "%s %s\n", progName, version)
+		os.Exit(0)
+	}
 
 	// Load patterns from file
 	if opts.patternFile != "" {
@@ -778,7 +1247,11 @@ func main() {
 
 	if len(files) == 0 {
 		// Read from stdin
-		res := grepReader(os.Stdin, "(standard input)", re, opts, false)
+		label := opts.label
+		if label == "" {
+			label = "(standard input)"
+		}
+		res := grepReader(os.Stdin, label, re, opts, false)
 		matched = res.matched
 	} else {
 		for _, f := range files {
