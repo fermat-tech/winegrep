@@ -25,7 +25,7 @@ func init() {
 }
 
 // version is set to the released tag (e.g. "v1.0.1"). Bump it with each release.
-const version = "v1.0.1"
+const version = "v1.1.0"
 
 // ---- stdout / stderr writers ----
 
