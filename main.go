@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -25,7 +24,7 @@ func init() {
 }
 
 // version is set to the released tag (e.g. "v1.0.1"). Bump it with each release.
-const version = "v1.1.0"
+const version = "v1.1.1"
 
 // ---- stdout / stderr writers ----
 
@@ -92,6 +91,7 @@ type options struct {
 	forceFile   bool     // -H
 	noFileName  bool     // -h
 	recursive   bool     // -r / -R
+	dereference bool     // -R / --dereference-recursive: follow symlinked dirs while recursing
 	quiet       bool     // -q
 	maxCount    int      // -m N  (0 = unlimited)
 	afterCtx    int      // -A N
@@ -265,8 +265,11 @@ func parseFlags(args []string) (*options, []string) {
 				}
 				opts.afterCtx = n
 				opts.beforeCtx = n
-			case "recursive", "dereference-recursive":
+			case "recursive":
 				opts.recursive = true
+			case "dereference-recursive":
+				opts.recursive = true
+				opts.dereference = true
 			case "quiet", "silent":
 				opts.quiet = true
 			case "no-messages":
@@ -446,8 +449,12 @@ func parseFlags(args []string) (*options, []string) {
 				case 'h':
 					opts.noFileName = true
 					j++
-				case 'r', 'R':
+				case 'r':
 					opts.recursive = true
+					j++
+				case 'R':
+					opts.recursive = true
+					opts.dereference = true
 					j++
 				case 'q':
 					opts.quiet = true
@@ -1058,30 +1065,148 @@ func grepPath(path string, re *regexp.Regexp, opts *options, multiFile bool) (ma
 	return res.matched
 }
 
-func grepDir(dir string, re *regexp.Regexp, opts *options) bool {
+// grepDir walks dir recursively for -r/-R. Two things about it are load-
+// bearing rather than stylistic:
+//
+//  1. It uses an explicit heap-allocated stack instead of recursive calls
+//     (unlike filepath.WalkDir, which recurses through the Go call stack one
+//     frame per directory level). npm/pnpm workspaces commonly create
+//     Windows directory junctions (e.g. node_modules/@scope/pkg -> ../../pkg)
+//     that point back into the tree already being walked; following one with
+//     a call-stack-recursive walker is unbounded recursion, which previously
+//     crashed with "runtime: goroutine stack exceeds ... fatal error: stack
+//     overflow" instead of a clean error.
+//
+//  2. Cycle detection compares directories by real filesystem identity via
+//     os.Stat + os.SameFile, not by path string. This was verified against
+//     an actual self-referencing junction on Windows: filepath.EvalSymlinks
+//     silently leaves junction path components unresolved (it only rewrites
+//     true reparse-point symlinks), and os.Lstat doesn't set ModeSymlink for
+//     them either — so a path-string or Lstat-mode-bit approach never
+//     detects the cycle at all. os.Stat (which follows the junction the same
+//     way the OS itself does when any program opens it) plus os.SameFile
+//     (which compares the underlying volume+file-index Windows identity) is
+//     what actually recognizes "this junction leads back to an ancestor
+//     directory I'm already inside."
+// maxRecurseDepth bounds -r/-R directory nesting. Real trees, even
+// pathological ones, don't come close to this; it exists purely as a
+// backstop against reparse-point topologies the identity-based cycle check
+// doesn't catch (see the comment where it's checked, below).
+const maxRecurseDepth = 200
+
+func grepDir(root string, re *regexp.Regexp, opts *options) bool {
 	matched := false
-	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			warn("%s: %v", path, err)
-			return nil
-		}
-		if d.IsDir() {
-			if path != dir && dirExcluded(d.Name(), opts) {
-				return fs.SkipDir
-			}
-			return nil
-		}
-		if !fileIncluded(d.Name(), opts) {
-			return nil
-		}
-		if grepPath(path, re, opts, true) {
-			matched = true
-		}
-		return nil
-	})
+
+	rootInfo, err := os.Stat(root)
 	if err != nil {
-		warn("%v", err)
+		warn("%s: %v", root, err)
+		return false
 	}
+
+	type frame struct {
+		path  string
+		chain []os.FileInfo // root..path inclusive; used to detect cycles back to an ancestor
+	}
+
+	stack := []frame{{path: root, chain: []os.FileInfo{rootInfo}}}
+
+	for len(stack) > 0 {
+		f := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+
+		entries, err := os.ReadDir(f.path)
+		if err != nil {
+			warn("%s: %v", f.path, err)
+			continue
+		}
+
+		var subdirs []frame
+		for _, e := range entries {
+			full := filepath.Join(f.path, e.Name())
+
+			// os.ReadDir's DirEntry.IsDir() is Lstat-based (doesn't follow
+			// the entry), so it reports false for a directory reached
+			// through a symlink or junction. Using it here would let such
+			// entries fall through to the file branch below, which hands
+			// them to grepPath — and grepPath's own os.Stat *does* follow
+			// the link, sees a directory, and calls grepDir again as a
+			// fresh, ordinary Go function call with an empty ancestor
+			// chain, completely bypassing this loop's iterative stack and
+			// its cycle detection. That mutual recursion (grepDir ->
+			// grepPath -> grepDir -> ...) is exactly the unbounded
+			// call-stack growth this rewrite exists to eliminate, so
+			// directory-ness must be decided from a real (following) Stat,
+			// and every directory — real or reached through a link — must
+			// be pushed onto this function's own stack, never hkanded back
+			// to grepPath.
+			info, err := os.Stat(full)
+			if err != nil {
+				warn("%s: %v", full, err)
+				continue
+			}
+
+			if !info.IsDir() {
+				if !fileIncluded(e.Name(), opts) {
+					continue
+				}
+				if grepPath(full, re, opts, true) {
+					matched = true
+				}
+				continue
+			}
+
+			if dirExcluded(e.Name(), opts) {
+				continue
+			}
+			if !opts.dereference {
+				// -r (not -R) doesn't follow symlinked/junctioned
+				// directories: if following the path gives a different
+				// identity than not following it, it's a link.
+				linfo, lerr := os.Lstat(full)
+				if lerr == nil && !os.SameFile(linfo, info) {
+					continue
+				}
+			}
+			cycle := false
+			for _, anc := range f.chain {
+				if os.SameFile(anc, info) {
+					cycle = true
+					break
+				}
+			}
+			if cycle {
+				warn("%s: filesystem loop detected, skipping", full)
+				continue
+			}
+			// Hard backstop beyond the identity-based check above: two
+			// distinct links that both resolve to the same real target,
+			// neither one a direct ancestor of the other (e.g. two
+			// separate junctions into the same directory, one reachable
+			// through the other), can keep re-entering that target
+			// without ever matching an entry already in the chain.
+			// Observed in testing: such a case ran ~194KB of duplicate
+			// output before Windows' own MAX_PATH (260 chars) finally
+			// errored it out — an accident of path length, not a real
+			// guarantee, and long-path-enabled systems wouldn't even
+			// get that. This cap is depth, not the identity check, so
+			// it holds regardless of path length or reparse topology.
+			if len(f.chain) >= maxRecurseDepth {
+				warn("%s: maximum directory depth (%d) exceeded, skipping", full, maxRecurseDepth)
+				continue
+			}
+			chain := make([]os.FileInfo, len(f.chain)+1)
+			copy(chain, f.chain)
+			chain[len(f.chain)] = info
+			subdirs = append(subdirs, frame{path: full, chain: chain})
+		}
+
+		// Push in reverse so popping the stack visits subdirectories in
+		// their original (sorted) order, matching os.ReadDir's ordering.
+		for i := len(subdirs) - 1; i >= 0; i-- {
+			stack = append(stack, subdirs[i])
+		}
+	}
+
 	return matched
 }
 
